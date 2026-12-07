@@ -8,7 +8,7 @@ final class CloudTranscriptionTests: XCTestCase {
         let url = CloudTranscription.endpoint(host: "127.0.0.1:8317")
         XCTAssertEqual(
             url?.absoluteString,
-            "http://127.0.0.1:8317/v1beta/models/gemini-3.7-flash-high:generateContent"
+            "http://127.0.0.1:8317/v1beta/models/\(CloudTranscription.defaultModel):generateContent"
         )
     }
 
@@ -16,7 +16,7 @@ final class CloudTranscriptionTests: XCTestCase {
         let url = CloudTranscription.endpoint(host: "https://proxy.example.com")
         XCTAssertEqual(
             url?.absoluteString,
-            "https://proxy.example.com/v1beta/models/gemini-3.7-flash-high:generateContent"
+            "https://proxy.example.com/v1beta/models/\(CloudTranscription.defaultModel):generateContent"
         )
     }
 
@@ -24,7 +24,7 @@ final class CloudTranscriptionTests: XCTestCase {
         let url = CloudTranscription.endpoint(host: "http://localhost:8317///")
         XCTAssertEqual(
             url?.absoluteString,
-            "http://localhost:8317/v1beta/models/gemini-3.7-flash-high:generateContent"
+            "http://localhost:8317/v1beta/models/\(CloudTranscription.defaultModel):generateContent"
         )
     }
 
@@ -36,7 +36,7 @@ final class CloudTranscriptionTests: XCTestCase {
         )
         XCTAssertEqual(
             url?.absoluteString,
-            "http://localhost:8317/v1beta/models/gemini-3.7-flash-high:generateContent"
+            "http://localhost:8317/v1beta/models/\(CloudTranscription.defaultModel):generateContent"
         )
     }
 
@@ -85,6 +85,35 @@ final class CloudTranscriptionTests: XCTestCase {
         XCTAssertEqual(inline["data"] as? String, Data([1, 2, 3]).base64EncodedString())
     }
 
+    func testDictationUploadIsLabelledAsFlac() throws {
+        let inline = try inlineData(mimeType: CloudTranscription.flacMimeType)
+        XCTAssertEqual(inline["mime_type"] as? String, "audio/flac")
+    }
+
+    /// The low/minimal thinking variants lost dictations to empty answers or
+    /// 400s — guard against them being "optimised" back in.
+    func testModelAvoidsLowThinkingLevel() {
+        XCTAssertFalse(CloudTranscription.defaultModel.hasSuffix("-low"))
+        XCTAssertFalse(CloudTranscription.defaultModel.hasSuffix("-minimal"))
+    }
+
+    // MARK: - Hedge
+
+    func testHedgeDelayStartsAtSixSeconds() {
+        XCTAssertEqual(CloudTranscription.hedgeDelay(forSpeech: 0), 6, accuracy: 0.001)
+    }
+
+    /// Longer takes take longer to upload and to transcribe, so the backup
+    /// must wait longer before it counts the first request as stuck.
+    func testHedgeDelayGrowsWithTheTake() {
+        XCTAssertEqual(CloudTranscription.hedgeDelay(forSpeech: 20), 8, accuracy: 0.001)
+        XCTAssertEqual(CloudTranscription.hedgeDelay(forSpeech: 60), 12, accuracy: 0.001)
+    }
+
+    func testHedgeDelayIgnoresNegativeLength() {
+        XCTAssertEqual(CloudTranscription.hedgeDelay(forSpeech: -5), 6, accuracy: 0.001)
+    }
+
     func testTextOnlyRequestCarriesNoAudioPart() throws {
         let body = try CloudTranscription.requestBody(prompt: "составь итоги")
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -125,6 +154,17 @@ final class CloudTranscriptionTests: XCTestCase {
             """.utf8
         )
         XCTAssertEqual(try CloudTranscription.transcript(from: body), "первая\nвторая")
+    }
+
+    /// Thinking models emit internal reasoning in parts flagged `"thought": true`.
+    /// Those must never be pasted as part of a dictation or meeting transcript.
+    func testThoughtPartsAreExcluded() throws {
+        let body = Data(
+            """
+            {"candidates":[{"content":{"parts":[{"text":"draft reasoning","thought":true},{"text":"Итоговый текст."}]}}]}
+            """.utf8
+        )
+        XCTAssertEqual(try CloudTranscription.transcript(from: body), "Итоговый текст.")
     }
 
     /// The dedicated speech model answers exactly like this over this endpoint:

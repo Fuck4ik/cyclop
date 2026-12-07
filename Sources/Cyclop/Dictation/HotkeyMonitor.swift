@@ -15,13 +15,20 @@ final class HotkeyMonitor {
     /// Two quick taps instead of a hold — a shortcut for text typed often
     /// enough that dictating it every time is the slower way.
     var onDoubleTap: (() -> Void)?
+    /// Two quick taps of right Command: swap the last live dictation for the
+    /// prompted model's version of it.
+    var onCommandDoubleTap: (() -> Void)?
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var gesture = HoldGesture(minimumHold: 0.25)
+    private var commandGesture = HoldGesture(minimumHold: 0.25)
+    private var commandPressedAt: TimeInterval?
 
     /// Virtual keycode of the right Option key.
     private static let rightOptionKeyCode: Int64 = 61
+    /// Virtual keycode of the right Command key.
+    private static let rightCommandKeyCode: Int64 = 54
 
     deinit {
         // Disable and invalidate the event tap, even if the object is deallocated without
@@ -98,6 +105,8 @@ final class HotkeyMonitor {
         // so the next real press is read as the repeat-suppressed no-op
         // and only the one after that starts a recording.
         gesture = HoldGesture(minimumHold: 0.25)
+        commandGesture = HoldGesture(minimumHold: 0.25)
+        commandPressedAt = nil
     }
 
     private func handle(type: CGEventType, event: CGEvent) {
@@ -106,11 +115,17 @@ final class HotkeyMonitor {
         // avoid a stale press if the release was missed while the tap was down.
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             gesture = HoldGesture(minimumHold: 0.25)
+            commandGesture = HoldGesture(minimumHold: 0.25)
+            commandPressedAt = nil
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return
         }
-        guard type == .flagsChanged,
-              event.getIntegerValueField(.keyboardEventKeycode) == Self.rightOptionKeyCode
+        guard type == .flagsChanged else { return }
+        if event.getIntegerValueField(.keyboardEventKeycode) == Self.rightCommandKeyCode {
+            handleCommand(event)
+            return
+        }
+        guard event.getIntegerValueField(.keyboardEventKeycode) == Self.rightOptionKeyCode
         else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
@@ -130,6 +145,30 @@ final class HotkeyMonitor {
             case .ignoredTap:
                 onRelease?(0)
             }
+        }
+    }
+
+    /// Right Command is pressed all day as half of a shortcut, and the tap
+    /// only sees modifiers, not the C of ⌘C. So on release it asks the system
+    /// when a key last went down: if that happened while ⌘ was held, the
+    /// press was a chord and must not count toward a double tap. No extra
+    /// permission — the event source keeps that timestamp for everyone.
+    private func handleCommand(_ event: CGEvent) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if HoldGesture.isRightCommandDown(rawFlags: event.flags.rawValue) {
+            if commandGesture.press(at: now) { commandPressedAt = now }
+            return
+        }
+        let held = now - (commandPressedAt ?? now)
+        commandPressedAt = nil
+        let sinceKey = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        let sinceClick = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+        guard sinceKey > held, sinceClick > held else {
+            commandGesture.cancel()
+            return
+        }
+        if commandGesture.release(at: now) == .doubleTap {
+            onCommandDoubleTap?()
         }
     }
 }

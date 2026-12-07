@@ -111,10 +111,12 @@ public enum TranscriptMerger {
         // owner, and everyone else coming back out of the speakers. Both
         // lanes are then transcribed, and the transcript carries every remark
         // of every participant a second time under the owner's name — 178 of
-        // 215 lines on the call this was measured on. Dropping them here
-        // rather than at capture time also repairs recordings already made;
-        // `MeetingRecorder` stops the echo reaching the file at all, but only
-        // for meetings recorded after it.
+        // 215 lines on the call this was measured on. This is the only place
+        // that echo is dealt with, and on purpose: stopping it at capture
+        // time means macOS voice processing, which ducks the Mac's whole
+        // output and works over the input device the call itself is using —
+        // see `MeetingRecorder.prepareMicrophone`. Dropping it here costs the
+        // recording nothing and repairs meetings already on disk.
         let mine = microphone
             .filter { line in
                 !system.contains { other in

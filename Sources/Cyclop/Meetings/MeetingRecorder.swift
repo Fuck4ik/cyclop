@@ -1,5 +1,6 @@
 import AVFoundation
 import CyclopMeetings
+import os
 import ScreenCaptureKit
 
 /// Whether the microphone is muted right now, readable from the render thread.
@@ -86,11 +87,16 @@ final class MeetingRecorder: NSObject {
     /// voice reached both lanes and a real transcript opened with the whole
     /// meeting duplicated.
     ///
-    /// `AVAudioEngine` is here because it is the one that can turn on voice
-    /// processing, and voice processing is what subtracts the speakers from
-    /// the microphone. Without it, a Mac used without headphones records the
-    /// call twice — 178 of one call's 215 owner lines were other people's
-    /// words coming back through the room.
+    /// `AVAudioEngine` is what is left once ScreenCaptureKit is out: a tap on
+    /// the input node writes the owner's lane into its own file, and it asks
+    /// the device for nothing — the format the tap is built on is the format
+    /// the device already had.
+    ///
+    /// Deliberately without voice processing, which is what this lane used to
+    /// turn on to subtract the speakers from the microphone. See
+    /// `prepareMicrophone` for why recording a meeting must not touch how the
+    /// Mac sounds; the echo it removed is removed from the transcript instead,
+    /// by `TranscriptMerger.isEcho`.
     private let engine = AVAudioEngine()
     /// Read by the tap, written from the panel. Muting stops the owner's
     /// voice reaching the file — the microphone of a Mac in a room hears the
@@ -351,25 +357,28 @@ final class MeetingRecorder: NSObject {
             return false
         }
 
+        // Voice processing — macOS's own echo canceller — is deliberately
+        // left alone here, and this is the second time that decision has been
+        // made: it was turned on for exactly the echo this lane suffers from,
+        // and it made the Mac quieter for everybody.
+        //
+        // `AUVoiceProcessingIO` is not a filter over our samples. It is a
+        // voice-chat IO unit, and while it runs the whole machine behaves like
+        // a machine in a call: other audio is ducked system-wide — the
+        // default `duckingLevel` is "typical voice chat", and `.min` only
+        // softens it, there is no "off" — while AGC and the canceller work
+        // the shared input device, so the app actually carrying the meeting
+        // gets a quieter, chopped-up microphone. Both were reported from live
+        // calls: the other participants too quiet to follow, and the owner
+        // too quiet to be heard.
+        //
+        // Recording a meeting has to be something the meeting cannot feel.
+        // The echo is taken out of the transcript instead, where measurements
+        // on a real hour-long call put the two populations well apart —
+        // `TranscriptMerger.isEcho`.
         let input = engine.inputNode
-        // The whole reason this lane goes through an engine. Voice processing
-        // is macOS's acoustic echo canceller: it subtracts what the speakers
-        // are playing from what the microphone hears, which is exactly the
-        // duplication this recording suffers from without headphones. It
-        // throws on hardware that cannot do it, and that is not fatal — a
-        // lane with echo in it is still worth more than no lane, and
-        // TranscriptMerger drops the echo from the transcript afterwards.
-        do {
-            try input.setVoiceProcessingEnabled(true)
-        } catch {
-            NSLog("Cyclop: no echo cancellation for this microphone (%@)",
-                error.localizedDescription)
-        }
-
-        // Read after voice processing is on: turning it on reconfigures the
-        // node, and the format from before would describe the wrong stream.
         let inputFormat = input.outputFormat(forBus: 0)
-        guard inputFormat.channelCount > 0 else {
+        guard inputFormat.channelCount > 0, inputFormat.sampleRate > 0 else {
             NSLog("Cyclop: no usable microphone for the meeting's own lane")
             return false
         }
@@ -424,13 +433,8 @@ final class MeetingRecorder: NSObject {
 
         let input = engine.inputNode
         input.removeTap(onBus: 0)
-        // Voice processing does not always survive the switch, and without it
-        // the new device hears the speakers again.
-        if !input.isVoiceProcessingEnabled {
-            try? input.setVoiceProcessingEnabled(true)
-        }
         let format = input.outputFormat(forBus: 0)
-        guard format.channelCount > 0,
+        guard format.channelCount > 0, format.sampleRate > 0,
             let converter = AVAudioConverter(from: format, to: file.processingFormat)
         else {
             NSLog("Cyclop: the microphone did not come back after the device change")
@@ -468,6 +472,7 @@ final class MeetingRecorder: NSObject {
         let target = file.processingFormat
         let queue = microphoneQueue
         let gate = microphoneGate
+        let firstWrite = OSAllocatedUnfairLock(initialState: false)
 
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, when in
             let ratio = target.sampleRate / format.sampleRate
@@ -504,7 +509,9 @@ final class MeetingRecorder: NSObject {
             queue.async {
                 do {
                     try file.write(from: converted)
-                    Task { @MainActor in self?.microphoneDidWrite(at: hostTime) }
+                    if firstWrite.withLock({ let was = $0; $0 = true; return !was }) {
+                        Task { @MainActor in self?.microphoneDidWrite(at: hostTime) }
+                    }
                 } catch {
                     NSLog("Cyclop: dropped a microphone buffer (%@)", error.localizedDescription)
                 }
@@ -515,6 +522,7 @@ final class MeetingRecorder: NSObject {
     /// Starting the engine is the moment the microphone actually opens.
     private func startMicrophone() {
         do {
+            engine.prepare()
             try engine.start()
         } catch {
             NSLog("Cyclop: the meeting's microphone engine would not start (%@)",

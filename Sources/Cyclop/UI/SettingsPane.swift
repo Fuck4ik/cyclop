@@ -20,6 +20,7 @@ struct SettingsPane: View {
     @State private var finderMenuEnabled = FIFinderSyncController.isExtensionEnabled
     @State private var cloudHost = CloudTranscriber.host
     @State private var cloudToken = CloudCredentials.token
+    @State private var liveKey = CloudCredentials.liveKey
     @State private var ownerName = MeetingsController.ownerName
     @State private var shortcutText = ""
 
@@ -112,6 +113,17 @@ struct SettingsPane: View {
                     ) {
                         CloudCredentials.token = cloudToken
                     }
+                    // The live mode goes straight to Google rather than
+                    // through the address above, so it needs a key of its own.
+                    fieldRow(
+                        symbol: "bolt",
+                        title: localized("Google AI Studio key"),
+                        placeholder: localized("for Gemini Live"),
+                        text: $liveKey,
+                        secure: true
+                    ) {
+                        CloudCredentials.liveKey = liveKey
+                    }
                 }
 
                 // A row for where recordings land and one for the name that
@@ -176,6 +188,7 @@ struct SettingsPane: View {
             finderMenuEnabled = FIFinderSyncController.isExtensionEnabled
             cloudHost = CloudTranscriber.host
             cloudToken = CloudCredentials.token
+            liveKey = CloudCredentials.liveKey
             ownerName = MeetingsController.ownerName
             shortcutText = dictation.shortcutText
             refreshUsage()
@@ -313,9 +326,16 @@ struct SettingsPane: View {
             .multilineTextAlignment(.trailing)
             .frame(maxWidth: 150)
             .onSubmit(commit)
-            // A panel that hides on mouse-out takes the field with it, and
-            // `onSubmit` alone would lose everything typed without Enter.
-            .onChange(of: text.wrappedValue) { _, _ in commit() }
+            // A panel that hides on mouse-out removes this pane from the view
+            // hierarchy without firing `onSubmit`. Debouncing plus `onDisappear`
+            // saves pasted/typed values before switching tabs without rewriting
+            // the keychain on every keystroke.
+            .task(id: text.wrappedValue) {
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled else { return }
+                commit()
+            }
+            .onDisappear(perform: commit)
         }
         .padding(.horizontal, 8)
         .frame(height: 26)

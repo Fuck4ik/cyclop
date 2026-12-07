@@ -31,6 +31,9 @@ final class AudioRecorder {
     /// Loudness for the waveform under the notch. Written from the same tap
     /// callback as the samples, read by the view when it draws a frame.
     nonisolated let level = AudioLevel()
+    /// Where each converted chunk goes besides the accumulator — the live
+    /// session, when there is one. Read on the render thread, hence the lock.
+    private nonisolated let sink = ChunkSink()
     private var converter: AVAudioConverter?
     private(set) var isRecording = false
 
@@ -38,6 +41,12 @@ final class AudioRecorder {
     /// by the user releasing the key — see `handleConfigurationChange`. Nil
     /// (nothing usable was captured before the switch) is a valid value.
     var onInterrupted: ((URL?) -> Void)?
+
+    /// Receives the take while it is being spoken, 16 kHz mono, on the render
+    /// thread. Set before `start()`; cleared when the take ends.
+    func stream(to handler: (@Sendable ([Float]) -> Void)?) {
+        sink.set(handler)
+    }
 
     private var configurationObserver: NSObjectProtocol?
 
@@ -107,7 +116,7 @@ final class AudioRecorder {
         // closure needs from the instance, and capturing it directly (rather
         // than `[weak self]` plus a hop back to the instance) also avoids a
         // retain cycle through engine -> tap block -> self -> engine.
-        input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [accumulator, level] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [accumulator, level, sink] buffer, _ in
             let ratio = Self.sampleRate / inputFormat.sampleRate
             let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
             guard let converted = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
@@ -127,6 +136,7 @@ final class AudioRecorder {
             let chunk = Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)))
             accumulator.append(chunk)
             level.report(chunk)
+            sink.send(chunk)
         }
 
         // The engine reconfigures itself — without asking — when the input
@@ -162,6 +172,7 @@ final class AudioRecorder {
     private func finish() -> URL? {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        sink.set(nil)
         isRecording = false
         converter = nil
         if let configurationObserver {
@@ -213,5 +224,21 @@ final class AudioRecorder {
             pcm.floatChannelData![0].update(from: source.baseAddress!, count: buffer.count)
         }
         try file.write(from: pcm)
+    }
+}
+
+/// A handler the render thread can call while the main thread swaps it.
+private final class ChunkSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable ([Float]) -> Void)?
+
+    func set(_ handler: (@Sendable ([Float]) -> Void)?) {
+        lock.withLock { self.handler = handler }
+    }
+
+    func send(_ chunk: [Float]) {
+        // Called outside the lock, so a slow handler never holds up `set`.
+        let handler = lock.withLock { self.handler }
+        handler?(chunk)
     }
 }

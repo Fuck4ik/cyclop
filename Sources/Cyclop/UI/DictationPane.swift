@@ -224,7 +224,8 @@ struct DictationPane: View {
                             model: model,
                             progress: dictation.downloadingID == model.id ? currentProgress : nil,
                             select: {
-                                if model.id == DictationController.cloudModelID, !model.ready {
+                                if model.id == DictationController.cloudModelID
+                                    || model.id == DictationController.liveModelID, !model.ready {
                                     openSettings()
                                 } else {
                                     dictation.download(model.id)
@@ -287,11 +288,11 @@ private struct ModelRow: View {
     let progress: DownloadProgress?
     let select: () -> Void
     let delete: () -> Void
-    /// Only the cloud row has anything to configure — the address and the key.
+    /// Only the cloud rows have anything to configure — an address and keys.
     let configure: () -> Void
     @State private var hovering = false
 
-    /// The cloud row is not a checkpoint: nothing to download, nothing to
+    /// The cloud rows are not checkpoints: nothing to download, nothing to
     /// delete, and no megabytes to show on the right.
     private var isCloud: Bool { model.sizeMB == 0 }
 

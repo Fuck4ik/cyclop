@@ -13,7 +13,12 @@ import Foundation
 public enum CloudTranscription {
     /// The model that reads the audio. A general model rather than a
     /// speech-to-text one, because only a general model follows instructions.
-    public static let defaultModel = "gemini-3.7-flash-high"
+    ///
+    /// Switched from `gemini-3.8-flash-high` after upstream retired it (404):
+    /// `gemini-3-flash` answers through the proxy with audio and vision,
+    /// follows the Russian + English vocabulary prompt, and does not use the
+    /// broken `-low` thinking variant.
+    public static let defaultModel = "gemini-3-flash"
 
     /// Carries the same vocabulary as the local worker's `initial_prompt`, for
     /// the same reason: dictation is full of English technical terms, and
@@ -67,6 +72,25 @@ public enum CloudTranscription {
 
     /// Dictation records raw PCM into a wav file.
     public static let wavMimeType = "audio/wav"
+
+    /// What dictation actually uploads: the same samples, losslessly packed.
+    /// The uplink is the slow part of the round trip — a minute of wav is
+    /// 2.7 MB once base64'd — and FLAC halves it without touching a sample,
+    /// which a lossy codec could not promise.
+    public static let flacMimeType = "audio/flac"
+
+    /// How long a dictation waits for its answer before sending the same
+    /// request again, the first reply winning.
+    ///
+    /// Tuned so that roughly one take in eight sends the second request:
+    /// measured on 3.8 with compressed audio, the answer usually takes four
+    /// to eight seconds and grows with the length of the take. What the
+    /// backup is for is the tail — a proxy credential cooling down or a slow
+    /// upstream queue that holds one request for 20–30 seconds while the next
+    /// one sails through.
+    public static func hedgeDelay(forSpeech seconds: Double) -> TimeInterval {
+        6 + 0.1 * max(0, seconds)
+    }
 
     /// Meetings send an AAC track inside an MP4 container — `.m4a` on disk.
     /// The bytes start with `ftyp`, not `RIFF`, and a wav label over them is
@@ -152,15 +176,18 @@ public enum CloudTranscription {
 
     /// The transcript out of a successful response.
     ///
-    /// Every text part is joined: a model that thinks out loud splits its answer
+    /// Every non-thought text part is joined: a model can split its answer
     /// across parts, and dropping all but the first would silently truncate the
-    /// dictation. An empty result means no speech was recognised, which the
-    /// caller treats as "nothing to insert" rather than as a failure.
+    /// dictation, while keeping `thought: true` parts would paste the model's
+    /// internal reasoning into the transcript. An empty result means no speech
+    /// was recognised, which the caller treats as "nothing to insert" rather
+    /// than as a failure.
     public static func transcript(from data: Data) throws -> String {
         let response = try JSONDecoder().decode(Response.self, from: data)
         let text = response.candidates?
             .compactMap(\.content?.parts)
             .flatMap { $0 }
+            .filter { $0.thought != true }
             .compactMap(\.text)
             .joined(separator: "\n") ?? ""
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -212,6 +239,7 @@ public enum CloudTranscription {
             struct Content: Decodable {
                 struct Part: Decodable {
                     let text: String?
+                    let thought: Bool?
                 }
 
                 let parts: [Part]?

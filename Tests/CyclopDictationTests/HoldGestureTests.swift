@@ -114,4 +114,43 @@ final class HoldGestureTests: XCTestCase {
         XCTAssertFalse(HoldGesture.isRightOptionDown(rawFlags: leftOptionMask),
                        "Right Option should be detected as up, even with left held")
     }
+
+    // MARK: - Right Command
+
+    /// ⌘C then ⌘V is two quick presses of ⌘; cancelling each chord keeps
+    /// them from pairing into a double tap.
+    func testCancelledChordsNeverPair() {
+        var gesture = HoldGesture(minimumHold: 0.25)
+        _ = gesture.press(at: 0)
+        gesture.cancel()
+        _ = gesture.press(at: 0.2)
+        gesture.cancel()
+        _ = gesture.press(at: 0.3)
+        XCTAssertEqual(gesture.release(at: 0.35), .ignoredTap)
+    }
+
+    /// A chord between two real taps breaks the pair.
+    func testChordBetweenTapsBreaksThePair() {
+        var gesture = HoldGesture(minimumHold: 0.25)
+        _ = gesture.press(at: 0)
+        XCTAssertEqual(gesture.release(at: 0.05), .ignoredTap)
+        _ = gesture.press(at: 0.1)
+        gesture.cancel()
+        _ = gesture.press(at: 0.2)
+        XCTAssertEqual(gesture.release(at: 0.25), .ignoredTap)
+    }
+
+    func testCancelFreesAPressInFlight() {
+        var gesture = HoldGesture(minimumHold: 0.25)
+        XCTAssertTrue(gesture.press(at: 0))
+        gesture.cancel()
+        XCTAssertTrue(gesture.press(at: 1))
+    }
+
+    func testRightCommandIsReadFromItsOwnBit() {
+        let rightCommand: UInt64 = 0x10 | 0x100000
+        let leftCommand: UInt64 = 0x08 | 0x100000
+        XCTAssertTrue(HoldGesture.isRightCommandDown(rawFlags: rightCommand))
+        XCTAssertFalse(HoldGesture.isRightCommandDown(rawFlags: leftCommand))
+    }
 }

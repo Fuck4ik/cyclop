@@ -24,9 +24,18 @@ final class AudioTranscriptionClient {
     static let hostKey = "cyclop.dictation.cloudHost"
 
     static var host: String {
-        get { UserDefaults.standard.string(forKey: hostKey) ?? "" }
+        get {
+            if let env = ProcessInfo.processInfo.environment["CYCLOP_CLOUD_HOST"], !env.isEmpty {
+                return env
+            }
+            if let suite = UserDefaults(suiteName: "com.cyclop.app")?.string(forKey: hostKey), !suite.isEmpty {
+                return suite
+            }
+            return UserDefaults.standard.string(forKey: hostKey) ?? ""
+        }
         set {
-            UserDefaults.standard.set(newValue, forKey: hostKey)
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(trimmed, forKey: hostKey)
             // Flushed at once, deprecation and all: the token beside it goes
             // straight into the keychain, so a defaults write still in memory
             // when the app is killed leaves the pair half-saved — a host-less

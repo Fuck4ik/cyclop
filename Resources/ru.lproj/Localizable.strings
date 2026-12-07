@@ -200,3 +200,7 @@
 "needs an address and a key — click to set up" = "нужны адрес и ключ — нажми, чтобы настроить";
 "Address and key" = "Адрес и ключ";
 "%@, fast and costs this Mac nothing" = "%@, быстро и не грузит Mac";
+"instant — cleanup by rules, not by the model" = "мгновенно — чистка правилами, а не моделью";
+"needs a Google AI Studio key — click to set up" = "нужен ключ Google AI Studio — нажми, чтобы настроить";
+"Google AI Studio key" = "Ключ Google AI Studio";
+"for Gemini Live" = "для Gemini Live";

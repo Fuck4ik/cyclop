@@ -330,6 +330,7 @@ final class NotchViewModel: ObservableObject {
         // Whatever was typed makes it to disk even when quitting mid-thought.
         notes.flush()
         dictation.stop()
+        meetings.stop()
     }
 
     /// A screenshot that arrived on its own — copied elsewhere, or synced

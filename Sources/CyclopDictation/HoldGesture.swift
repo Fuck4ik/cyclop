@@ -54,6 +54,23 @@ public struct HoldGesture {
         return .ignoredTap
     }
 
+    /// Forgets the press in flight and any tap waiting for its pair. For a
+    /// modifier that turned out to be half of a chord — ⌘C is a press and a
+    /// release of ⌘ too, and two of them in a row must not read as a double
+    /// tap.
+    public mutating func cancel() {
+        pressedAt = nil
+        lastTapAt = nil
+    }
+
+    /// Whether the right Command key is held, by its device-specific bit
+    /// (NX_DEVICERCMDKEYMASK) — the generic Command flag cannot tell the two
+    /// sides apart, for the same reason as Option below.
+    public static func isRightCommandDown(rawFlags: UInt64) -> Bool {
+        let NX_DEVICERCMDKEYMASK: UInt64 = 0x10
+        return (rawFlags & NX_DEVICERCMDKEYMASK) != 0
+    }
+
     /// Determines whether the right Option key is currently held.
     ///
     /// CGEventFlags.maskAlternate is set when *any* Option is held. To distinguish

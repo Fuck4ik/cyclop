@@ -37,7 +37,15 @@ final class MeetingsController: ObservableObject {
     }
 
     static var ownerName: String {
-        get { UserDefaults.standard.string(forKey: ownerNameKey) ?? "" }
+        get {
+            if let env = ProcessInfo.processInfo.environment["CYCLOP_OWNER_NAME"], !env.isEmpty {
+                return env
+            }
+            if let suite = UserDefaults(suiteName: "com.cyclop.app")?.string(forKey: ownerNameKey), !suite.isEmpty {
+                return suite
+            }
+            return UserDefaults.standard.string(forKey: ownerNameKey) ?? ""
+        }
         set {
             // Sanitized on the way in with the exact same rule TranscriptMerger
             // applies on the way out: a paste from the clipboard — which is how
@@ -103,6 +111,17 @@ final class MeetingsController: ObservableObject {
         observeCaptureFailures()
         observeDetector()
         observeTermination()
+    }
+
+    func stop() {
+        finalizeBeforeTermination()
+        dismissOffer()
+        detector?.stop()
+        detector = nil
+        if let terminationObserver {
+            NotificationCenter.default.removeObserver(terminationObserver)
+            self.terminationObserver = nil
+        }
     }
 
     func toggleRecording() {
@@ -240,7 +259,7 @@ final class MeetingsController: ObservableObject {
                     folder,
                     recording: recording,
                     ownerName: Self.ownerName,
-                    progress: { [weak self] step in
+                    progress: { [weak self = self] step in
                         Task { @MainActor in self?.reportProgress(step) }
                     }
                 )
@@ -284,7 +303,7 @@ final class MeetingsController: ObservableObject {
                     meeting.folder,
                     recording: recording,
                     ownerName: Self.ownerName,
-                    progress: { [weak self] step in
+                    progress: { [weak self = self] step in
                         Task { @MainActor in self?.reportProgress(step) }
                     }
                 )

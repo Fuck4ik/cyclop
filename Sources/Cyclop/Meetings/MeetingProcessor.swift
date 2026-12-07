@@ -23,8 +23,8 @@ final class MeetingProcessor {
         }
     }
 
-    /// The same model dictation uses, named once. A second literal here would
-    /// have been a second thing to remember when the model changes.
+    /// The same model dictation uses, named once. Keeping a second literal here
+    /// caused meetings to stay pinned to a retired model after dictation moved.
     private static let model = CloudTranscription.defaultModel
 
     private let client: AudioTranscriptionClient

@@ -45,6 +45,8 @@ final class DictationController: ObservableObject {
     private let recorder = AudioRecorder()
     private let bridge = TranscriberBridge()
     private let cloud = CloudTranscriber()
+    /// The live session of the take being recorded, if live mode is on.
+    private var live: LiveTranscriber?
     private let store = DictationHistoryStore()
     private let player = RecordingPlayer()
     private var pendingAudio: URL?
@@ -135,6 +137,7 @@ final class DictationController: ObservableObject {
 
         hotkey.onPress = { [weak self] in self?.beginRecording() }
         hotkey.onDoubleTap = { [weak self] in self?.insertShortcut() }
+        hotkey.onCommandDoubleTap = { [weak self] in self?.swapLastLiveTake() }
         // The hold duration is not needed here: HoldGesture already swallows
         // a tap shorter than its minimum, and AudioRecorder separately drops
         // a take too short to contain speech (see its own minimum below the
@@ -173,6 +176,7 @@ final class DictationController: ObservableObject {
         // history entry to keep it for, so it is discarded exactly like a
         // failed or empty transcription rather than left to rot in the
         // recordings folder.
+        cancelLiveSession()
         if let leftover = recorder.stop() { discard(leftover) }
     }
 
@@ -335,6 +339,9 @@ final class DictationController: ObservableObject {
         guard !isBusy else { return }
         let text = shortcutText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        // Typed after the last live take, so deleting that take's length
+        // from here would eat this instead.
+        liveTake = nil
         TextInserter.insert(text)
     }
 
@@ -374,11 +381,35 @@ final class DictationController: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: cloudSelectedKey) }
     }
 
+    /// The live row: Google's streaming speech model, heard while the key is
+    /// held. A separate flag rather than a third value of the cloud one, so a
+    /// defaults file written before it existed still reads the same.
+    static let liveModelID = "live"
+    private static let liveSelectedKey = "cyclop.dictation.useLive"
+
+    static var isLiveSelected: Bool {
+        get { UserDefaults.standard.bool(forKey: liveSelectedKey) }
+        set { UserDefaults.standard.set(newValue, forKey: liveSelectedKey) }
+    }
+
     /// Puts the cloud row at the top of the worker's catalog and, when it is
     /// the chosen one, clears the worker's own selection: the panel shows one
     /// selected row, and the worker has no idea the cloud exists.
     private static func withCloudRow(_ models: [DictationModel]) -> [DictationModel] {
-        let selected = isCloudSelected && CloudTranscriber.isConfigured
+        let liveSelected = isLiveSelected && LiveTranscriber.isConfigured
+        let cloudSelected = !liveSelected && isCloudSelected && CloudTranscriber.isConfigured
+        let selected = liveSelected || cloudSelected
+        let live = DictationModel(
+            id: liveModelID,
+            label: "Gemini Live",
+            repo: "",
+            detail: LiveTranscriber.isConfigured
+                ? localized("instant — cleanup by rules, not by the model")
+                : localized("needs a Google AI Studio key — click to set up"),
+            sizeMB: 0,
+            ready: LiveTranscriber.isConfigured,
+            selected: liveSelected
+        )
         let cloud = DictationModel(
             id: cloudModelID,
             label: "Gemini",
@@ -388,10 +419,10 @@ final class DictationController: ObservableObject {
                 : localized("needs an address and a key — click to set up"),
             sizeMB: 0,
             ready: CloudTranscriber.isConfigured,
-            selected: selected
+            selected: cloudSelected
         )
-        guard selected else { return [cloud] + models }
-        return [cloud] + models.map {
+        guard selected else { return [live, cloud] + models }
+        return [live, cloud] + models.map {
             DictationModel(
                 id: $0.id, label: $0.label, repo: $0.repo, detail: $0.detail,
                 sizeMB: $0.sizeMB, ready: $0.ready, selected: false
@@ -408,13 +439,15 @@ final class DictationController: ObservableObject {
     func download(_ id: String) {
         // The cloud row has no weights: picking it is a preference, not a
         // download, and it must not start the worker to answer that.
-        if id == Self.cloudModelID {
-            Self.isCloudSelected = true
+        if id == Self.cloudModelID || id == Self.liveModelID {
+            Self.isCloudSelected = id == Self.cloudModelID
+            Self.isLiveSelected = id == Self.liveModelID
             refreshModels()
             if state == .needsModel { state = .idle }
             return
         }
         Self.isCloudSelected = false
+        Self.isLiveSelected = false
         let blank = DownloadProgress(fraction: 0, downloadedMB: 0, totalMB: 0)
         downloadProgress = blank
         downloadingID = id
@@ -493,19 +526,52 @@ final class DictationController: ObservableObject {
             state = .needsPermission
             return
         }
+        // Whatever this take pastes lands after the previous one, which can no
+        // longer be swapped by deleting backwards from the cursor.
+        liveTake = nil
+        // Before the recorder, so the very first chunk has somewhere to go,
+        // and before `state` changes, whose subscribers run synchronously.
+        startLiveSession()
         do {
             try recorder.start()
             state = .recording
             startedAt = Date()
             // Fetch the weights now, not when the key comes back up: on a
             // machine that has none, the download runs while the sentence is
-            // still being spoken instead of after it. Costs nothing when they
-            // are already here — the worker answers `ready` immediately — and
-            // has the interpreter warm by the time there is audio to hand it.
-            bridge.ensureModel()
+            // still being spoken instead of after it. Skipped when cloud or
+            // live recognition is selected so the Python worker stays down
+            // unless a take actually falls back to Whisper.
+            let usingCloud = (Self.isLiveSelected && LiveTranscriber.isConfigured)
+                || (Self.isCloudSelected && CloudTranscriber.isConfigured)
+            if !usingCloud {
+                bridge.ensureModel()
+            }
         } catch {
+            cancelLiveSession()
             state = .failed(error.localizedDescription)
         }
+    }
+
+    /// Opens the live session as the key goes down: the connection takes most
+    /// of a second, and the point of this mode is that the words are heard
+    /// while they are spoken. A session that cannot open is simply not there,
+    /// and the take goes the prompted cloud way when the key comes up.
+    private func startLiveSession() {
+        guard Self.isLiveSelected, LiveTranscriber.isConfigured else { return }
+        do {
+            let session = try LiveTranscriber()
+            live = session
+            recorder.stream { session.append($0) }
+            session.start()
+        } catch {
+            NSLog("Cyclop: live session not started (%@)", error.localizedDescription)
+        }
+    }
+
+    private func cancelLiveSession() {
+        recorder.stream(to: nil)
+        live?.cancel()
+        live = nil
     }
 
     private func endRecording() {
@@ -518,6 +584,7 @@ final class DictationController: ObservableObject {
     /// key release does, and both hand back an optional URL.
     private func finishRecording(_ url: URL?) {
         guard let url else {
+            cancelLiveSession()
             state = .idle
             return
         }
@@ -527,11 +594,131 @@ final class DictationController: ObservableObject {
         // of a download.
         state = downloadProgress.map { State.downloading($0) } ?? .transcribing
         armTranscribeTimeout()
+        if let session = live {
+            live = nil
+            transcribeLive(url, session)
+            return
+        }
         if Self.isCloudSelected, CloudTranscriber.isConfigured {
             transcribeInCloud(url)
             return
         }
         bridge.transcribe(path: url)
+    }
+
+    // MARK: - Second opinion
+
+    /// The last live take, kept for a double tap of right ⌘. The live model
+    /// is fast but can drop words — a list of English names read out in a
+    /// Russian sentence vanished whole — so the prompted model hears the same
+    /// wav in the background, and the tap swaps the pasted text for its
+    /// version in place. Anything typed after the take clears this.
+    private struct LiveTake {
+        let id = UUID()
+        let audio: URL
+        let inserted: String
+        let app: pid_t?
+        let startedAt = Date()
+        var better: String?
+        var failed = false
+        var wantsSwap = false
+    }
+
+    private var liveTake: LiveTake?
+
+    private func refine(_ text: String, audio: URL) {
+        guard CloudTranscriber.isConfigured else {
+            liveTake = nil
+            return
+        }
+        let take = LiveTake(
+            audio: audio,
+            inserted: text,
+            app: NSWorkspace.shared.frontmostApplication?.processIdentifier
+        )
+        liveTake = take
+        runRefinement(of: take.id, audio: audio)
+    }
+
+    private func runRefinement(of id: UUID, audio: URL) {
+        let cloud = cloud
+        Task { [weak self] in
+            var better: String?
+            do {
+                better = try await cloud.transcribe(wav: audio)
+            } catch {
+                NSLog("Cyclop: second opinion failed (%@)", error.localizedDescription)
+            }
+            guard let self, liveTake?.id == id else { return }
+            if let better, !better.isEmpty {
+                liveTake?.better = better
+                if liveTake?.wantsSwap == true { swapLastLiveTake() }
+            } else {
+                liveTake?.failed = true
+                // Asked for and not coming: say so rather than leave the tap
+                // looking ignored. The next tap tries again.
+                if liveTake?.wantsSwap == true {
+                    liveTake?.wantsSwap = false
+                    NSSound.beep()
+                }
+            }
+        }
+    }
+
+    /// Right ⌘ tapped twice. Swaps at once when the prompted model has
+    /// already answered, and as soon as it does otherwise.
+    func swapLastLiveTake() {
+        guard !isBusy, var take = liveTake else {
+            NSSound.beep()
+            return
+        }
+        // Deleting backwards in some other window would eat text that has
+        // nothing to do with the dictation.
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == take.app else {
+            NSSound.beep()
+            return
+        }
+        guard let better = take.better else {
+            take.wantsSwap = true
+            let retry = take.failed
+            take.failed = false
+            liveTake = take
+            if retry { runRefinement(of: take.id, audio: take.audio) }
+            return
+        }
+        liveTake = nil
+        guard better != take.inserted else { return }
+        TextInserter.replace(last: take.inserted.count, with: better)
+        lastText = better
+        store.append(DictationRecord(
+            text: better,
+            audio: take.audio.lastPathComponent,
+            took: Date().timeIntervalSince(take.startedAt),
+            model: CloudTranscription.defaultModel
+        ))
+        objectWillChange.send()
+    }
+
+    /// Live recognition, with the prompted cloud model behind it and Whisper
+    /// behind that. The wav was written either way, so a session that failed
+    /// or went quiet costs a few seconds, never the words.
+    private func transcribeLive(_ url: URL, _ session: LiveTranscriber) {
+        Task { [weak self] in
+            do {
+                let text = try await session.finish()
+                guard let self, pendingAudio == url else { return }
+                handle(.success(.init(text: text, model: LiveTranscription.model)))
+            } catch {
+                guard let self else { return }
+                NSLog("Cyclop: live recognition failed (%@), falling back", error.localizedDescription)
+                guard state == .transcribing, pendingAudio == url else { return }
+                if CloudTranscriber.isConfigured {
+                    transcribeInCloud(url)
+                } else {
+                    bridge.transcribe(path: url)
+                }
+            }
+        }
     }
 
     /// Cloud recognition, with the local worker as the safety net.
@@ -545,6 +732,10 @@ final class DictationController: ObservableObject {
             guard let self else { return }
             do {
                 let text = try await cloud.transcribe(wav: url)
+                // Same guard as the fallback below: an answer that outlived
+                // its take's timeout must not land under the next take's
+                // cursor, filed against that take's wav.
+                guard pendingAudio == url else { return }
                 handle(.success(.init(text: text, model: CloudTranscription.defaultModel)))
             } catch {
                 NSLog("Cyclop: cloud recognition failed (%@), falling back to Whisper",
@@ -645,6 +836,9 @@ final class DictationController: ObservableObject {
                 took: took,
                 model: transcription.model ?? Self.fallbackModel
             ))
+            if transcription.model == LiveTranscription.model, let audio = pendingAudio {
+                refine(text, audio: audio)
+            }
             objectWillChange.send()
         case .failure(let error):
             state = .failed(error.localizedDescription)
